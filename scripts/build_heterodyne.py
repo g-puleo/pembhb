@@ -5,7 +5,8 @@
         --box /data/gpuleo/mbhb/2026/10/15/channelizedmlp_maskzero_mlp60k/prior_after_round_26.yaml \
         --obs /data/gpuleo/mbhb/obs_nested_rt/obs_84d_withnoise.h5 --n-bins 8000 --out-dir DIR
 
-Bins: equal summed drift of h / h_fid at the box edges (heterodyne.drift). Writes DIR/het_{N}.npz,
+Bins: equal summed drift of h / h_fid at the box edges (heterodyne.drift). With --masks the box is a
+prior_after_round_N.yaml and the drift is the max over draws from its masks (truncation_round_N.npz). Writes DIR/het_{N}.npz,
 DIR/{obs}_het{N}_withnoise.h5 (signal and stored noise of the fine obs, binned separately) and
 configs/{config}_het.yaml: the same config with td.heterodyne.file and the box as prior.
 """
@@ -19,6 +20,7 @@ import yaml
 
 from pembhb import ROOT_DIR
 from pembhb.heterodyne import Heterodyne, bins_from_drift, drift, support_start
+from pembhb.mask_truncation import MaskRejectSampler, load_truncation
 from pembhb.simulator import MBHBSimulatorFD
 from pembhb.utils import ordered_prior_keys
 
@@ -28,7 +30,10 @@ parser.add_argument("--fiducial", required=True, help="yaml with theta_med (fidu
 parser.add_argument("--box", required=True, help="prior yaml (key 'prior') the bins must cover")
 parser.add_argument("--obs", required=True, help="fine-grid obs with stored noise_fd")
 parser.add_argument("--n-bins", type=int, default=8000)
+parser.add_argument("--masks", action="store_true", help="drift from draws inside the masks of --box")
+parser.add_argument("--n-samples", type=int, default=500, help="mask draws for the drift (--masks)")
 parser.add_argument("--out-dir", required=True)
+parser.add_argument("--out-config", default=None, help="default: {config}_het.yaml next to --config")
 args = parser.parse_args()
 
 conf = yaml.safe_load(open(os.path.join(ROOT_DIR, args.config)))
@@ -56,7 +61,24 @@ def h_of(theta):
 
 h_fid = h_of(theta_fid)
 i0 = support_start(h_fid)
-edges, eps = bins_from_drift(drift(h_of, theta_fid, box, h_fid, i0), args.n_bins)
+if args.masks:
+    saved = load_truncation(args.box, args.box.replace("prior_after_round_", "truncation_round_")
+                            .removesuffix(".yaml") + ".npz")
+    sampler = MaskRejectSampler(prior_bounds=saved["prior"], intervals_1d=saved["intervals_1d"],
+                                masks_2d=saved["masks_2d"], rng=np.random.default_rng(0),
+                                dist_uniform_in_volume=conf.get("prior_dist_volumetric", True),
+                                spin_param_basis=conf["spin_param_basis"], round_idx=0)
+    bb, _ = sampler.sample(args.n_samples, sim.t_obs_end_SI)
+    dl_r = np.zeros(h_fid.shape[1] - i0 - 1)
+    for j in range(0, args.n_samples, 32):
+        for h in sim.waveform(bb[:, j:j + 32]):
+            with np.errstate(divide="ignore", invalid="ignore"):
+                r = h[:, i0:].astype(np.complex128) / h_fid[:, i0:]
+                step = np.abs(np.log(r[:, 1:] / r[:, :-1]))
+            dl_r = np.maximum(dl_r, np.nan_to_num(step, nan=0.0, posinf=0.0).max(axis=0))
+else:
+    dl_r = drift(h_of, theta_fid, box, h_fid, i0)
+edges, eps = bins_from_drift(dl_r, args.n_bins)
 w = 4 * sim.df / sim.asd ** 2
 het = Heterodyne.from_fiducial(edges + i0, h_fid, w, sim.freqs, sim.df, eps)
 os.makedirs(args.out_dir, exist_ok=True)
@@ -68,7 +90,7 @@ print(f"{het.n_bins} bins from {sim.freqs[i0]:.3e} Hz (fine bin {i0}), eps {eps:
 het_conf = copy.deepcopy(conf)
 het_conf["prior"] = box
 het_conf["waveform_params"]["td"]["heterodyne"] = {"file": het_path}
-conf_path = os.path.join(ROOT_DIR, args.config.removesuffix(".yaml") + "_het.yaml")
+conf_path = os.path.join(ROOT_DIR, args.out_config or args.config.removesuffix(".yaml") + "_het.yaml")
 with open(conf_path, "w") as f:
     f.write(f"# {args.config} heterodyned on {het_path} (scripts/build_heterodyne.py); prior = {args.box}\n")
     yaml.safe_dump(het_conf, f, sort_keys=False)

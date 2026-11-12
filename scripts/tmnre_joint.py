@@ -252,9 +252,19 @@ def _discover_last_round(run_name, data_root_dir):
 class SequentialTrainerJoint:
     """Round-based TMNRE trainer using joint AE+NRE training."""
 
-    def __init__(self, train_conf, datagen_conf, dataset_obs_path, resume=False, seed=42):
+    def __init__(self, train_conf, datagen_conf, dataset_obs_path, resume=False, seed=42,
+                 initial_truncation=None):
         self.train_conf = train_conf
         self.datagen_conf = datagen_conf
+        # Round 1 starts from another run's truncation (prior box + masks), e.g. the
+        # stage-1 region for a heterodyned stage 2.
+        init_saved = None
+        if initial_truncation is not None:
+            init_saved = load_truncation(
+                initial_truncation, initial_truncation.replace("prior_after_round_", "truncation_round_")
+                .removesuffix(".yaml") + ".npz")
+            datagen_conf["prior"] = init_saved["prior"]
+            print(f"[InitTrunc] round-1 prior from {initial_truncation}: {init_saved['prior']}")
         # Untruncated initial prior — the reference for the very first
         # prior-shrink cold-restart comparison (see _train_joint).
         self._initial_prior = copy.deepcopy(datagen_conf["prior"])
@@ -404,6 +414,21 @@ class SequentialTrainerJoint:
             self.train_conf.get("truncation", {}),
             self.train_conf.get("truncation_veto", {}),
             utils.ordered_prior_keys(self.datagen_conf.get("spin_param_basis", "chi1chi2")))
+        if init_saved is not None and init_saved["mode"] == "mask":
+            if self.truncator.mode != "mask":
+                raise ValueError("--initial-truncation with masks needs truncation.mode: mask")
+            self._mask_sampler = MaskRejectSampler(
+                prior_bounds=init_saved["prior"],
+                intervals_1d=init_saved["intervals_1d"],
+                masks_2d=init_saved["masks_2d"],
+                rng=np.random.default_rng([self.seed, 0]),
+                dist_uniform_in_volume=self.datagen_conf.get("prior_dist_volumetric", True),
+                spin_param_basis=self.datagen_conf.get("spin_param_basis", "chi1chi2"),
+                round_idx=1,
+            )
+            self.truncator.restore(init_saved)
+            print(f"[InitTrunc] {len(init_saved['intervals_1d'])} 1D interval set(s), "
+                  f"{len(init_saved['masks_2d'])} 2D mask(s) as the round-1 proposal and domain")
         retired = {"enabled", "log_coverage", "min_coverage", "n_coverage"} & set(
             self.train_conf.get("truncation_veto", {}))
         if retired:
@@ -2172,6 +2197,9 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=42,
                         help="Master RNG seed for reproducibility (seeds torch, numpy, "
                              "python random via Lightning seed_everything). Default: 42.")
+    parser.add_argument("--initial-truncation", default=None,
+                        help="prior_after_round_N.yaml of another run (its truncation_round_N.npz "
+                             "alongside): round 1 samples from that region and treats it as the domain.")
     parser.add_argument("name", help="Unique name for this run (appended to timestamps in logs and plots). "
                                      "Ignored when --resume is used.")
 
@@ -2201,6 +2229,7 @@ if __name__ == "__main__":
             datagen_conf=datagen_config,
             dataset_obs_path=args.obs_path,
             seed=args.seed,
+            initial_truncation=args.initial_truncation,
         )
         trainer.run(n_rounds=args.n_rounds)
     else:

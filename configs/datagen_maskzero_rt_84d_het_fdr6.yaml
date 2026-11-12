@@ -1,0 +1,81 @@
+# configs/datagen_maskzero_rt_84d.yaml heterodyned on /data/gpuleo/mbhb/stage2_from_stage1/fd_r6/het_8000.npz (scripts/build_heterodyne.py); prior = /data/gpuleo/mbhb/2026/10/28/channelizedmlp_conv60k_gpustream/prior_after_round_6.yaml; td.chunk 16 (A100: 7.3 ms/sim, 13 GiB)
+waveform_params:
+  channels: AE
+  modes:
+  - - 2
+    - 2
+  - - 2
+    - 1
+  - - 3
+    - 3
+  - - 3
+    - 2
+  - - 4
+    - 4
+  - - 4
+    - 3
+  noise: sangria
+  duration: 12
+  freq_spacing: linear
+  n_freq_bins: 4096
+  fmin: 0.0001
+  downsamplefactor: 1
+  t_obs_start: 288.25636300400004
+  td:
+    dt: 5.0
+    round_trip: true
+    lookback_days: 180
+    taper_days: 1.0
+    bbhx_length: 4096
+    chunk: 16
+    heterodyne:
+      file: /data/gpuleo/mbhb/stage2_from_stage1/fd_r6/het_8000.npz
+prior:
+  Deltat:
+  - -2.50193020109937
+  - -2.479603146851063
+  chi_diff:
+  - -0.04729445878555996
+  - 0.10640965275520366
+  chi_eff:
+  - -0.015444402268622082
+  - 0.007688854882121066
+  cosinc:
+  - -0.5237181903421877
+  - 0.5311390387907156
+  dist:
+  - 6.689538802429741
+  - 10.61799004977569
+  lambda:
+  - 0.0
+  - 6.283185307179586
+  logMchirp:
+  - 5.249545382522182
+  - 5.250261025291751
+  phi:
+  - 1.8875183484298184
+  - 3.7426974297993563
+  psi:
+  - -1.734723475976807e-18
+  - 3.14159265358979
+  q:
+  - 2.9261354172066794
+  - 3.0836923645064243
+  sinbeta:
+  - -0.96495361328125
+  - 0.45449882507324235
+prior_dist_volumetric: true
+injection:
+  logMchirp: 5.25
+  q: 3.0
+  chi_eff: 0.0
+  chi_diff: 0.0
+  dist: 10.0
+  phi: 3.1415
+  cosinc: 0.5
+  lambda: 3.14159265358979
+  sinbeta: 0.2
+  psi: 1.0
+  Deltat: -2.5
+spin_param_basis: chieff_chidiff
+backend: cuda12x
