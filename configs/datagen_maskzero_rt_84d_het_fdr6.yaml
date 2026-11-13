@@ -1,4 +1,4 @@
-# configs/datagen_maskzero_rt_84d.yaml heterodyned on /data/gpuleo/mbhb/stage2_from_stage1/fd_r6/het_8000.npz (scripts/build_heterodyne.py); prior = /data/gpuleo/mbhb/2026/10/28/channelizedmlp_conv60k_gpustream/prior_after_round_6.yaml; td.chunk 16 (A100: 7.3 ms/sim, 13 GiB)
+# configs/datagen_maskzero_rt_84d.yaml heterodyned on /data/gpuleo/mbhb/stage2_from_stage1/fd_r6/het_8000.npz (scripts/build_heterodyne.py); prior = /data/gpuleo/mbhb/2026/10/28/channelizedmlp_conv60k_gpustream/prior_after_round_6.yaml; td.chunk 8 (A100: 10.5 ms/sim, 6 GiB; shares the GPU with the injf10 run)
 waveform_params:
   channels: AE
   modes:
@@ -27,7 +27,7 @@ waveform_params:
     lookback_days: 180
     taper_days: 1.0
     bbhx_length: 4096
-    chunk: 16
+    chunk: 8
     heterodyne:
       file: /data/gpuleo/mbhb/stage2_from_stage1/fd_r6/het_8000.npz
 prior:
