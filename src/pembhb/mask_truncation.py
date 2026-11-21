@@ -926,3 +926,31 @@ class MaskRejectSampler:
 
     def samples_to_bbhx_input(self, samples, t_obs_end):
         return self.base.samples_to_bbhx_input(samples, t_obs_end)
+
+
+def proposal_contains(sampler, tmnre):
+    """(N,) bool: which tmnre points (11, N) lie in the support of ``sampler``.
+
+    Handles ``UniformSampler`` (the box) and :class:`MaskRejectSampler` (box, 1D
+    intervals, 2D masks); returns ``None`` for any other sampler. Box edges and
+    interval ends get one float32 spacing of slack: stored parameters are float32.
+    """
+    if not isinstance(sampler, (UniformSampler, MaskRejectSampler)):
+        return None
+    tmnre = np.asarray(tmnre, dtype=np.float64)
+    base = getattr(sampler, "base", sampler)
+    slack = np.spacing(np.abs(tmnre).astype(np.float32)).astype(np.float64)
+    lo, hi = base.lower_bounds.astype(np.float64), base.upper_bounds.astype(np.float64)
+    if base.dist_uniform_in_volume:
+        lo[_DIST_IDX], hi[_DIST_IDX] = np.cbrt(lo[_DIST_IDX]), np.cbrt(hi[_DIST_IDX])
+    inside = (tmnre >= lo - slack) & (tmnre <= hi + slack)
+    for idx, intervals in getattr(sampler, "intervals_1d", {}).items():
+        v, s = tmnre[idx], slack[idx]
+        inside[idx] = np.any([(v >= a - s) & (v <= b + s) for a, b in intervals], axis=0)
+    for m in getattr(sampler, "masks_2d", []):
+        i, j = m["idx"]
+        inside[i] = inside[j] = region_of_pair(m).contains(np.stack([tmnre[i], tmnre[j]]))
+    ok = inside.all(axis=0)
+    if base.spin_param_basis == "chieff_chidiff":
+        ok &= base._accept_spin(tmnre)
+    return ok

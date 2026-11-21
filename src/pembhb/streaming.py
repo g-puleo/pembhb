@@ -72,6 +72,34 @@ class RingBuffer:
         self._seen_rows = [ torch.zeros(buffer_size, dtype=torch.bool) for _ in range(n_buffers)]
         self.distinct_sims_seen=0
         self.count_seen=False
+        # False only between restart() and the buffer's first commit of the new round
+        self._valid = [True] * n_buffers
+
+    def restart(self):
+        """Reuse the ring for a new round: clear every flag and mark all buffers
+        not readable until their first ``commit_fill``. The stored rows are kept."""
+        self._init_state(self.n, self.M, self.reuse_threshold)
+        self._valid = [False] * self.n
+
+    def valid_buffers(self):
+        return [j for j in range(self.n) if self._valid[j]]
+
+    def move_rows(self, src, dst):
+        """Copy the rows at flat positions ``src`` (buffer * M + row) to ``dst``;
+        both ascending. All of ``src`` is read before anything is written."""
+        src, dst = np.asarray(src), np.asarray(dst)
+        for bufs in self.fields.values():
+            dev = bufs[0].device
+            rows = torch.cat([bufs[j][torch.as_tensor(src[src // self.M == j] % self.M, device=dev)]
+                              for j in np.unique(src // self.M)])
+            for j in np.unique(dst // self.M):
+                sel = dst // self.M == j
+                bufs[j][torch.as_tensor(dst[sel] % self.M, device=dev)] = rows[torch.as_tensor(sel, device=dev)]
+
+    def write_rows(self, j, offs, chunk):
+        """Copy a sub-batch into buffer ``j`` at the row offsets ``offs``."""
+        for name, dst_list in self.fields.items():
+            dst_list[j][torch.as_tensor(offs, device=dst_list[j].device)] = chunk[name].to(dst_list[j].dtype)
     # --- producer side --------------------------------------------------
 
     def seed_fill(self, j, chunk):
@@ -124,7 +152,7 @@ class RingBuffer:
                 for _ in range(self.n):
                     j = self._rr
                     self._rr = (self._rr + 1) % self.n
-                    if not self._filling[j]:
+                    if not self._filling[j] and self._valid[j]:
                         self._in_use[j] = True
                         return j
                 self._cond.wait()
@@ -208,6 +236,7 @@ class RingBuffer:
         """Mark buffer ``j`` ready after an incremental fill (see ``write_slice``)."""
         with self._cond:
             self._filling[j] = False
+            self._valid[j] = True
             self._consumed[j] = 0
             self._seen_rows[j].zero_()
             self._fill_clock += 1
@@ -226,6 +255,62 @@ class RingBuffer:
         self.distinct_sims_seen += new
 
 
+class _FixedParams:
+    """Sampler stand-in that hands the simulator a given set of parameters."""
+
+    def __init__(self, sampler, tmnre):
+        self._sampler, self._tmnre = sampler, tmnre
+
+    def sample(self, n, t_obs_end):
+        assert n == self._tmnre.shape[1]
+        return self._sampler.samples_to_bbhx_input(self._tmnre.copy(), t_obs_end), self._tmnre
+
+    def __getattr__(self, name):
+        return getattr(self._sampler, name)
+
+
+def plan_reuse(ring, old_sampler, new_sampler, t_obs_end, move_chunk=2000):
+    """Carry the previous round's simulations into the new round's ring, in place.
+
+    Every slot of the new ring gets a parameter draw from the new proposal. A
+    draw that falls in A = support(old) & support(new) is replaced by a stored
+    row (an old simulation inside A, i.e. an independent draw of the same
+    density on A) while any are left; the other slots keep their draw and are
+    simulated. The ring therefore holds draws of the new proposal whether or
+    not it is nested in the old one.
+
+    Returns ``{buffer: (row offsets, tmnre (P, n))}`` for the slots still to
+    simulate plus the counts, or ``None`` if a sampler is of an unknown type.
+    Call ``ring.restart()`` afterwards; buffers become readable as the producer
+    commits them.
+    """
+    from pembhb.mask_truncation import proposal_contains
+
+    M, N = ring.M, ring.n * ring.M
+    theta = new_sampler.sample(N, t_obs_end)[1]
+    in_new, in_old = proposal_contains(new_sampler, theta), proposal_contains(old_sampler, theta)
+    if in_new is None or in_old is None:
+        return None
+    in_a = in_new & in_old
+    stored = []
+    for j in ring.valid_buffers():   # a buffer whose fill never completed holds rows of an older proposal
+        p = ring.fields["params"][j].cpu().numpy().T.astype(np.float64)
+        stored.append(j * M + np.nonzero(proposal_contains(new_sampler, p) & proposal_contains(old_sampler, p))[0])
+    stored = np.concatenate(stored) if stored else np.zeros(0, dtype=np.int64)
+    use = in_a & (np.cumsum(in_a) <= stored.size)
+    slots = np.nonzero(use)[0]              # slot of the c-th stored row; slots[c] >= c
+    n_used = slots.size
+    stored = stored[:n_used]
+    for c in range(0, n_used, move_chunk):                  # pack to the front: stored[c] >= c
+        ring.move_rows(stored[c:c + move_chunk], np.arange(c, min(c + move_chunk, n_used)))
+    for c in reversed(range(0, n_used, move_chunk)):        # spread to the slots, last rows first
+        ring.move_rows(np.arange(c, min(c + move_chunk, n_used)), slots[c:c + move_chunk])
+    fresh = np.nonzero(~use)[0]
+    todo = {j: (fresh[fresh // M == j] % M, theta[:, fresh[fresh // M == j]]) for j in range(ring.n)}
+    return {"todo": todo, "n_reused": int(n_used), "n_fresh": int(fresh.size),
+            "params": torch.as_tensor(theta.T, dtype=ring.fields["params"][0].dtype)}
+
+
 class Producer:
     """Background thread that continuously refills a ``RingBuffer`` from a
     simulator.
@@ -237,19 +322,46 @@ class Producer:
     ``self.error`` and the ring is stopped so the consumer never hangs.
     """
 
-    def __init__(self, ring, sim, gen_batch_size=250):
+    def __init__(self, ring, sim, gen_batch_size=250, plan=None):
         self.ring = ring
         self.sim = sim
         self.gen_batch_size = int(gen_batch_size)  # sub-batch per bbhx call (VRAM)
         self.error = None
         self.n_seed = 0    # buffers filled by the blocking seed_fill_all()
         self.n_chunks = 0  # buffers refreshed by the running producer loop
+        # plan_reuse output: per buffer, the slots still to simulate (see plan_reuse)
+        self._todo = dict(plan["todo"]) if plan else {}
+        self.n_reused = plan["n_reused"] if plan else 0
+        self.n_planned = 0  # waveforms simulated to complete the reused buffers
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     @property
     def samples_generated(self):
-        """Total waveforms generated this round = (seed + running) * M."""
-        return (self.n_seed + self.n_chunks) * self.ring.M
+        """Total waveforms generated this round = (seed + running) * M + planned."""
+        return (self.n_seed + self.n_chunks) * self.ring.M + self.n_planned
+
+    def _fill_planned(self, j):
+        """Simulate buffer ``j``'s planned slots at their planned parameters, then commit."""
+        offs, theta = self._todo[j]
+        real = self.sim.sampler
+        try:
+            for i in range(0, len(offs), self.gen_batch_size):
+                if self.ring._stop:
+                    return False
+                th = theta[:, i:i + self.gen_batch_size]
+                self.sim.sampler = _FixedParams(real, th)
+                self.ring.write_rows(j, offs[i:i + self.gen_batch_size],
+                                     self._chunk(self.sim.sample(th.shape[1], keep_on_gpu=True)))
+                self.n_planned += th.shape[1]
+        finally:
+            self.sim.sampler = real
+        del self._todo[j]
+        self.ring.commit_fill(j)
+        return True
+
+    def fill_first_planned(self):
+        """Blocking: complete the planned buffer with the fewest slots to simulate."""
+        self._fill_planned(min(self._todo, key=lambda j: len(self._todo[j][0])))
 
     def _chunk(self, sample):
         """Map one ``sim.sample`` output onto the ring's field tensors."""
@@ -272,10 +384,13 @@ class Producer:
         (no separate full-M chunk tensor)."""
         M, gb = self.ring.M, self.gen_batch_size
         for off in range(0, M, gb):
+            if self.ring._stop:     # round over: leave the buffer as it is (old and new rows, same proposal)
+                return False
             n = min(gb, M - off)
             sample = self.sim.sample(n, keep_on_gpu=True)
             self.ring.write_slice(j, off, self._chunk(sample))
         self.ring.commit_fill(j)
+        return True
 
     def seed_fill_all(self):
         """Blocking initial fill of every buffer; call once before ``start()``."""
@@ -291,12 +406,15 @@ class Producer:
 
     def _run(self):
         try:
+            for j in sorted(self._todo, key=lambda j: len(self._todo[j][0])):
+                if not self._fill_planned(j):
+                    return
             while True:
                 j = self.ring.acquire_writable()
                 if j is None:
                     return
-                self._fill(j)
-                self.n_chunks += 1
+                if self._fill(j):
+                    self.n_chunks += 1
         except Exception as e:  # noqa: BLE001 - surface to the main thread
             self.error = e
             self.ring.stop()
@@ -427,7 +545,7 @@ class StreamingDataModule(L.LightningDataModule):
 
     def __init__(self, ring, sim, val_pool, batch_size, noise_factor=1.0,
                  n_train_noise_realisations=1, device="cuda", samples_per_epoch=None,
-                 dataset_style="iterable"):
+                 dataset_style="iterable", params_pool=None):
         super().__init__()
         # dataset_style selects the train-dataloader semantics:
         #   "iterable"  (default) -> StreamingChunkIterable: stream distinct chunks
@@ -465,7 +583,8 @@ class StreamingDataModule(L.LightningDataModule):
         # (computed once, before the producer starts overwriting anything).
         # Kept on CPU to match MBHBDataModule.get_params_mean_std (downstream
         # code does np.array(mean) on the result).
-        self._params_pool = torch.cat(
+        # params_pool: given when the ring is still being completed (round-to-round reuse)
+        self._params_pool = params_pool if params_pool is not None else torch.cat(
             [ring.fields["params"][j] for j in range(ring.n)], dim=0).cpu()
         self.median_snr = self._compute_median_snr()
 

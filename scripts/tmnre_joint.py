@@ -583,19 +583,35 @@ class SequentialTrainerJoint:
         C, F = probe["wave_fd"].shape[1], probe["wave_fd"].shape[2]
         n_params = probe["parameters"].shape[0]
 
-        # Release the PREVIOUS round's ring before allocating this one.
-        # _train_joint calls ring.stop(), but that only signals the producer
-        # thread -- the buffers stay alive as long as _ring / _producer /
-        # data_module / test_dataloader reference them (and through the
-        # data_module, the old simulator's bbhx workspace too). Without this,
-        # every round leaks a full ring: n_buffers * buffer_size * C * F
-        # complex samples, ~6.3 GiB at 3 x 35000 x 2 x 4096.
-        if getattr(self, "_ring", None) is not None:
+        # Round-to-round reuse: keep the previous ring and carry over the simulations
+        # that lie in the new proposal (streaming.plan_reuse); only the rest is simulated.
+        plan, old_ring, old_producer = None, getattr(self, "_ring", None), getattr(self, "_producer", None)
+        if sconf.get("reuse_across_rounds", False) and old_ring is not None:
+            old_producer.join(timeout=120)
+            same = (old_ring.n == n_buffers and old_ring.M == M and old_ring.device == device
+                    and tuple(old_ring.fields["wave_fd"][0].shape[1:]) == (C, F)
+                    and old_ring.fields["params"][0].shape[1] == n_params)
+            if same and not old_producer._thread.is_alive() and old_producer.error is None:
+                from pembhb.streaming import plan_reuse
+                plan = plan_reuse(old_ring, old_producer.sim.sampler, sim.sampler, sim.t_obs_end_SI)
+            if plan is None:
+                print(f"[Round {round_idx}][streaming] ring reuse not possible, refilling", flush=True)
+
+        # Drop the PREVIOUS round's objects. _train_joint calls ring.stop(), but
+        # that only signals the producer thread -- the buffers stay alive as long
+        # as _ring / _producer / data_module / test_dataloader reference them (and
+        # through the data_module, the old simulator's bbhx workspace too).
+        # Without this, every round leaks a full ring: n_buffers * buffer_size *
+        # C * F complex samples, ~6.3 GiB at 3 x 35000 x 2 x 4096.
+        if old_ring is not None:
             import gc
             self.test_dataloader = None
             self.data_module = None
             self._producer = None
             self._ring = None
+            old_producer = None
+            if plan is None:
+                old_ring = None
             # Lightning never detaches a module from its trainer: the previous
             # round's model still reaches trainer -> datamodule -> ring.
             if getattr(self, "model", None) is not None:
@@ -603,16 +619,25 @@ class SequentialTrainerJoint:
             gc.collect()
             torch.cuda.empty_cache()
 
-        ring = RingBuffer(
-            n_buffers=n_buffers, buffer_size=M,
-            sample_shapes={"wave_fd": (C, F), "params": (n_params,)},
-            dtypes={"wave_fd": get_torch_complex_dtype(), "params": get_torch_dtype()},
-            device=device,
-            host_fields=("params",),  # keep params on CPU (matches HDF5 path),
-            reuse_threshold=sconf.get("reuse_threshold", 1)
-        )
-        producer = Producer(ring, sim, gen_batch_size=int(sconf.get("gen_batch_size", 250)))
-        producer.seed_fill_all()  # blocking: give the trainer data on step 0
+        if plan is not None:
+            ring = old_ring
+            ring.restart()
+            producer = Producer(ring, sim, gen_batch_size=int(sconf.get("gen_batch_size", 250)), plan=plan)
+            producer.fill_first_planned()  # blocking: one readable buffer for step 0
+            print(f"[Round {round_idx}][streaming] ring reuse: {plan['n_reused']} of {n_buffers * M} "
+                  f"simulations carried over, {plan['n_fresh']} to simulate ({producer.n_planned} before "
+                  f"training starts); {time.time() - self._stream_t0:.0f} s since round start", flush=True)
+        else:
+            ring = RingBuffer(
+                n_buffers=n_buffers, buffer_size=M,
+                sample_shapes={"wave_fd": (C, F), "params": (n_params,)},
+                dtypes={"wave_fd": get_torch_complex_dtype(), "params": get_torch_dtype()},
+                device=device,
+                host_fields=("params",),  # keep params on CPU (matches HDF5 path),
+                reuse_threshold=sconf.get("reuse_threshold", 1)
+            )
+            producer = Producer(ring, sim, gen_batch_size=int(sconf.get("gen_batch_size", 250)))
+            producer.seed_fill_all()  # blocking: give the trainer data on step 0
 
         # Frozen validation pool (generated once, never refreshed this round).
         # Kept on CPU so callbacks reading it via np.asarray work unchanged.
@@ -635,6 +660,7 @@ class SequentialTrainerJoint:
             # "iterable" (default, fresh chunks/epoch) or "mapstyle" (legacy
             # July-6 behaviour: one buffer/epoch cycled over, producer throttled).
             dataset_style=sconf.get("dataset_style", "iterable"),
+            params_pool=plan["params"] if plan is not None else None,
         )
         self.data_module.setup(stage="fit")
         self.test_dataloader = self.data_module.test_dataloader()
@@ -1930,7 +1956,9 @@ class SequentialTrainerJoint:
             total = self._producer.samples_generated
             stream_msg = (
                 f"[Round {round_idx}][streaming] effective sims: {total} "
-                f"({n_seed} seed buffers + {n_chunks} refresh chunks x {M} samples); "
+                f"({n_seed} seed buffers + {n_chunks} refresh chunks x {M} samples"
+                + (f" + {self._producer.n_planned} to complete {self._producer.n_reused} carried over"
+                   if self._producer.n_reused else "") + "); "
                 f"round wall-time {elapsed:.1f}s "
                 f"({elapsed/60:.1f} min); gen rate ~{total/max(elapsed,1):.0f} samples/s"
             )
