@@ -10,9 +10,15 @@ Var(Re r_bar_b) = Var(Im r_bar_b) = 1 / B_b.
 The binned grid is published as centroid freqs, widths df_b and the effective ASD
 sqrt(4 df_b / B_b), so noise_scale = asd / sqrt(4 df) = 1 / sqrt(B_b).
 """
+import contextlib
+import hashlib
+import os
+import time
+
 import numpy as np
 import torch
 
+from pembhb import DATA_ROOT_DIR
 from pembhb.tapered_noise import _REGISTRY, TaperedNoise
 
 _H5_KEYS = ("het_edges", "het_c", "het_B", "het_freqs", "het_df", "het_fine_freqs")
@@ -163,16 +169,98 @@ class Heterodyne:
         return cls(*(f[k][()] for k in _H5_KEYS), eps=float(f.attrs["het_eps"]))
 
 
+def _fingerprint(fine, het):
+    """Hash of every array the binned-noise map J reads; a cached L is valid iff it matches."""
+    h = hashlib.sha256(np.float64(fine.dt).tobytes())
+    for a in (fine.sigma_full, fine.window, fine.keep_idx, fine.phase, het.edges, het.c, het.B):
+        h.update(np.ascontiguousarray(np.asarray(a)).tobytes())
+    return h.hexdigest()[:16]
+
+
+@contextlib.contextmanager
+def _matmul_precision(mode):
+    """set_precision('float32') sets 'medium' (TF32) globally; the noise draw needs full FP32."""
+    prev = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision(mode)
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(prev)
+
+
+# (fingerprint, device) -> L, shared: each round builds a new simulator and _REGISTRY keeps the old ones alive
+_L_CACHE = {}
+
+
 class HeterodynedNoise:
-    """Tapered noise drawn on the fine grid, then relative-binned. Same interface as TaperedNoise."""
+    """Tapered noise, relative-binned. Same interface as TaperedNoise.
+
+    On CUDA in float32 the draw is L xi, with L L^T the exact covariance of the binned noise, built once
+    and cached in DATA_ROOT_DIR/cache under _fingerprint. Otherwise fine-grid draws are binned.
+    """
 
     def __init__(self, fine, het, chunk=16):
         self.fine, self.het, self.chunk = fine, het, int(chunk)
+        self._fp = None
         self.key = id(self)
         _REGISTRY[self.key] = self
 
+    def _lin(self, re, im, sigma, w, keep, phase):
+        """The draw as a real-linear map of the unit normals: (b, C, F) x2 -> (b, C, 2N) real."""
+        x = torch.fft.irfft(torch.complex(re, im) * sigma, n=self.fine.n, dim=-1) / self.fine.dt
+        r = self.het.bin((self.fine.dt * torch.fft.rfft(x * w, dim=-1))[..., keep] * phase)
+        return torch.view_as_real(r).reshape(re.shape[0], re.shape[1], -1)
+
+    def _build_L(self, device, nb=32):
+        """Per channel, the (2N, 2N) float32 Cholesky factor of C = J J^T; column j of C is J (J^T e_j)."""
+        sigma, w, keep, phase = self.fine._on(device, torch.float64)
+        n_ch, F = sigma.shape
+        D = 2 * self.het.n_bins
+        C = [torch.empty(D, D, dtype=torch.float64, device=device) for _ in range(n_ch)]
+        for j0 in range(0, D, nb):
+            js = torch.arange(j0, min(j0 + nb, D), device=device)
+            re = torch.zeros(len(js), n_ch, F, dtype=torch.float64, device=device, requires_grad=True)
+            im = torch.zeros_like(re, requires_grad=True)
+            s = self._lin(re, im, sigma, w, keep, phase)[torch.arange(len(js), device=device), :, js].sum()
+            g_re, g_im = torch.autograd.grad(s, (re, im))
+            with torch.no_grad():
+                cols = self._lin(g_re, g_im, sigma, w, keep, phase)
+            for c in range(n_ch):
+                C[c][:, js] = cols[:, c].T
+        L = []
+        for c in range(n_ch):
+            L.append(torch.linalg.cholesky(C[c]).float())   # reads the lower triangle only
+            C[c] = None
+        return L
+
+    def _factor(self, device):
+        device = torch.device(device)
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
+        if self._fp is None:
+            self._fp = _fingerprint(self.fine, self.het)
+        key = (self._fp, str(device))
+        if key not in _L_CACHE:
+            path = os.path.join(DATA_ROOT_DIR, "cache", f"het_noise_L_{self._fp}.pt")
+            if os.path.exists(path):
+                _L_CACHE[key] = torch.load(path, map_location=device)
+            else:
+                t0 = time.time()
+                _L_CACHE[key] = self._build_L(device)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                torch.save([l.cpu() for l in _L_CACHE[key]], path + ".tmp")
+                os.replace(path + ".tmp", path)
+                print(f"[HeterodynedNoise] built L in {time.time() - t0:.0f} s -> {path}")
+        return _L_CACHE[key]
+
     def draw(self, B, device="cpu", dtype=torch.float32, generator=None):
-        """(B, C, N) binned noise; fine draws of ``chunk`` samples at a time bound the memory."""
+        """(B, C, N) binned noise: L xi on CUDA in float32, else fine-grid draws of ``chunk`` samples, binned."""
+        if torch.device(device).type == "cuda" and dtype == torch.float32:
+            L = self._factor(device)
+            xi = torch.randn(B, len(L), L[0].shape[0], device=device, generator=generator)
+            with _matmul_precision("highest"):
+                r = torch.stack([xi[:, c] @ L[c].T for c in range(len(L))], dim=1)
+            return torch.view_as_complex(r.reshape(B, len(L), -1, 2))
         return torch.cat([self.het.bin(self.fine.draw(min(self.chunk, B - i), device, dtype, generator))
                           for i in range(0, B, self.chunk)])
 

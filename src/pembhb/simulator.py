@@ -349,6 +349,8 @@ class MBHBSimulatorFD:
         self.filtered_asd = self.asd.copy()
         self.n_freq_bins = self.het.n_bins
         self.noise_model = HeterodynedNoise(self.noise_model, self.het, het_conf.get("noise_chunk", 16))
+        if self.backend_name.startswith("cuda"):
+            self.noise_model._factor("cuda")   # build or load L before the ring and the model take the GPU
         print(f"[MBHBSimulatorFD] heterodyne: {self.fine_freqs.size} fine bins -> {self.n_freq_bins} "
               f"(eps {self.het.eps:.3f}, {het_conf['file']})")
 
