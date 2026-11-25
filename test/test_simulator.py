@@ -136,15 +136,32 @@ def test_td_grid(conf):
     np.testing.assert_allclose(s.df, 1 / s.obs_length)
 
 
-def test_td_rejects_fmax_and_taper_without_round_trip(conf):
+def test_td_rejects_fmax_and_early_generation(conf):
     c = _td(conf)
     c["waveform_params"]["fmax"] = 3e-3
     with pytest.raises(ValueError):
         _build(c)
-    with pytest.raises(ValueError):
-        _build(_td(conf, taper_days=1.0))
+    with pytest.raises(ValueError):           # band top above Nyquist
+        _build(_td(conf, fmax=1.0))
     with pytest.raises(ValueError):           # generation window before t = 0
         _build(_td(conf, round_trip=True, lookback_days=7, taper_days=0))
+
+
+def test_native_signal_with_tapered_noise_on_a_band(conf):
+    # stage 1: native signal, the noise model and effective asd of the tapered cut, bins up to td.fmax
+    import torch
+    plain = _build(_td(conf), prior=_pinned(conf))
+    rt = _build(_td(conf, t_obs_start=30.0, round_trip=True, lookback_days=7, taper_days=1.0), prior=_pinned(conf))
+    full = _build(_td(conf, t_obs_start=30.0, taper_days=1.0), prior=_pinned(conf))
+    band = _build(_td(conf, t_obs_start=30.0, taper_days=1.0, fmax=2e-3), prior=_pinned(conf))
+    assert plain.noise_model is None and full.noise_model is not None
+    np.testing.assert_array_equal(full.asd, rt.asd)
+    draw = lambda s: s.draw_noise(2, generator=torch.Generator().manual_seed(1))
+    np.testing.assert_array_equal(draw(full), draw(rt))
+    m = np.isin(full.freqs, band.freqs)
+    assert band.freqs[-1] < 2e-3 <= full.freqs[m.size - 1] and 0 < m.sum() == band.n_freq_bins < full.n_freq_bins
+    np.testing.assert_allclose(draw(band), draw(full)[..., m], rtol=1e-12, atol=0)
+    np.testing.assert_array_equal(band.sample(1)["wave_fd"], full.sample(1)["wave_fd"][..., m])
 
 
 def test_round_trip_identity(conf):

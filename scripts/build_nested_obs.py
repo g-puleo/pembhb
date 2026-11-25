@@ -43,8 +43,8 @@ for path in args.configs:
     inj = conf["injection"]
     conf["prior"] = {k: [float(inj[k]), float(inj[k])] for k in conf["prior"]}
     td = conf["waveform_params"].get("td") or {}
-    if not td.get("round_trip") or not td.get("taper_days"):
-        raise ValueError(f"{path}: needs td.round_trip and taper_days > 0 (a rectangular cut of a long "
+    if not td.get("taper_days"):
+        raise ValueError(f"{path}: needs td.taper_days > 0 (a rectangular cut of a long "
                          "stream does not have the diagonal noise the training assumes)")
     confs.append(conf)
     sims.append(MBHBSimulatorFD(conf, sampler_init_kwargs={"prior_bounds": conf["prior"],
@@ -58,7 +58,8 @@ for s, c in zip(sims[1:], confs[1:]):
     assert c["waveform_params"]["td"]["taper_days"] == confs[0]["waveform_params"]["td"]["taper_days"]
 
 t_end, dt = ref.t_obs_end_SI, ref.dt
-need = max(s.t_obs_end_SI - s.t_gen_start_SI for s in sims) / DAY_SI
+# a native-signal config (stage 1) has no generation window: its cut only needs the obs window itself
+need = max(s.t_obs_end_SI - getattr(s, "t_gen_start_SI", s.t_obs_start_SI) for s in sims) / DAY_SI
 
 if args.long_stream:
     with h5py.File(args.long_stream, "r") as f:
@@ -122,6 +123,6 @@ for s in sims:
     w = 4 * s.df / s.asd ** 2
     dh = np.sum(np.abs(h[0] - s.waveform(bbhx)[0]) ** 2 * w)
     chi2 = np.sum(np.abs(n[0]) ** 2 * w)        # Re and Im each N(0, 1) after whitening
-    print(f"{cut_days:g} d: SNR {s.get_SNR_FD(h)[0]:.1f}, |h_obs - h_sim|^2 = {dh:.3g} (sim lookback "
-          f"{s.td['lookback_days']} d), whitened noise chi2/dof = {chi2 / (2 * h.shape[1] * h.shape[2]):.3f} "
+    print(f"{cut_days:g} d: SNR {s.get_SNR_FD(h)[0]:.1f}, |h_obs - h_sim|^2 = {dh:.3g} (sim "
+          f"{'lookback %g d' % s.td['lookback_days'] if s.round_trip else 'native'}), {h.shape[-1]} bins, whitened noise chi2/dof = {chi2 / (2 * h.shape[1] * h.shape[2]):.3f} "
           f"-> {fname}")

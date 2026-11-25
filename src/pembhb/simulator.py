@@ -175,7 +175,10 @@ class MBHBSimulatorFD:
                 raise ValueError("waveform_params.fmax is set by td.dt (fmax = 1/(2 dt)); remove it.")
             if freq_spacing != "linear":
                 raise ValueError("td requires freq_spacing: linear (the DFT grid k/T)")
-            self.fmax = 0.5 / td["dt"]
+            nyquist = 0.5 / td["dt"]
+            self.fmax = float(td.get("fmax", nyquist))   # top of the kept band; the grid still goes to Nyquist
+            if self.fmax > nyquist:
+                raise ValueError(f"td.fmax = {self.fmax:g} Hz is above Nyquist 1/(2 dt) = {nyquist:g} Hz")
         else:
             self.fmax = conf["waveform_params"]["fmax"]
         if self.fmax > REF_FMAX:
@@ -188,8 +191,6 @@ class MBHBSimulatorFD:
         self.freq_spacing = freq_spacing
         self.td = td
         self.round_trip = bool(td and td["round_trip"])
-        if td is not None and not self.round_trip and td.get("taper_days", 0):
-            raise ValueError("td.taper_days needs td.round_trip: true (the taper acts in the time domain)")
         self.noise_model = None
         self.het = None
         self.taper_w2 = 1.0
@@ -249,8 +250,12 @@ class MBHBSimulatorFD:
             self.df = bin_widths(self.freqs)
 
         noise_model = conf["waveform_params"]["noise"]
+        if td is not None and (self.round_trip or td.get("taper_days", 0)):
+            self._setup_window(td, noise_model)
         if self.round_trip:
-            self._setup_round_trip(td, noise_model)
+            self._setup_round_trip(td)
+        elif self.noise_model is not None:
+            print("[MBHBSimulatorFD] native signal with tapered noise: valid only above the switch-on band.")
 
         # ASD. The grid starts at fmin >= FMIN_FLOOR by construction, so no
         # masking is needed; ``filtered_asd`` is kept as an alias for the
@@ -310,8 +315,8 @@ class MBHBSimulatorFD:
                                        "eps": self.het.eps, "n_fine_bins": int(self.fine_freqs.size)}
 
     # -----------------------------------------
-    def _setup_round_trip(self, td, noise_model):
-        """Generation grid [t_obs_start - lookback, t_obs_end], taper and the matching noise model."""
+    def _setup_round_trip(self, td):
+        """Generation grid [t_obs_start - lookback, t_obs_end]."""
         self.t_gen_start_SI = self.t_obs_start_SI - td["lookback_days"] * DAY_SI
         if self.t_gen_start_SI < 0:
             raise ValueError(
@@ -325,6 +330,9 @@ class MBHBSimulatorFD:
         # full band before the cut: zeroing vetoed / sub-fmin bins here would ring into the kept ones
         self.gen_band = np.flatnonzero(self.f_gen >= F_GEN_MIN)
         self.chunk = int(td.get("chunk", 8))
+
+    def _setup_window(self, td, noise_model):
+        """Taper of the cut window and the noise model of the tapered data."""
         self.window = tukey(self.n_time, int(round(td["taper_days"] * DAY_SI / self.dt)),
                             td.get("taper_sides", "both"),
                             int(round(td.get("taper_days_end", td["taper_days"]) * DAY_SI / self.dt)))
