@@ -1,0 +1,24 @@
+--- a/bbhx/response/fastfdresponse.py
++++ b/bbhx/response/fastfdresponse.py
+@@ -486,6 +486,21 @@
+             self._orbits_ptr,
+         )
+ 
++        # Since bbhx 1.1.0 the C code is given Sun-relative spacecraft positions, which
++        # leaves a second copy of the orbital delay exp(2 pi i f k.p0 / c) in the transfer
++        # functions (the first one is in the phase). Remove it; p0 as in Response.cu.
++        npp = self.num_per_param
++        t_resp = self.response_carrier[(includes_amps + 1) * npp : (includes_amps + 2) * npp]
++        k_dot_p0 = -AU_SI * self.xp.cos(beta)[:, None] * self.xp.cos(
++            lam[:, None] - Omega0 * t_resp.reshape(num_bin_all, -1)
++        )
++        undo = self.xp.exp(-2j * np.pi / C_SI * self.freqs.ravel() * k_dot_p0.ravel())
++        for j in (2, 4, 6):
++            re = self.response_carrier[(includes_amps + j) * npp : (includes_amps + j + 1) * npp]
++            im = self.response_carrier[(includes_amps + j + 1) * npp : (includes_amps + j + 2) * npp]
++            z = (re + 1j * im) * undo
++            re[:], im[:] = z.real, z.imag
++
+         # adjust input phase arrays in-place
+         if use_phase_tf and adjust_phase:
+             output = self.response_carrier[

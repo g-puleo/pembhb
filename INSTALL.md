@@ -3,8 +3,8 @@
 `pembhb` generates waveforms with [`bbhx`](https://github.com/mikekatz04/BBHx)
 and LISA noise and orbits with
 [`lisaanalysistools`](https://github.com/mikekatz04/LISAanalysistools). Both are
-installed from pip. The pinned versions below need **two small patches to bbhx**
-before they work together.
+installed from pip. The pinned versions below need **three small patches to
+bbhx**: two before they work together, one for a bug in the LISA response.
 
 Tested with Python 3.11, torch 2.6 (CUDA 12.4), and the package versions below:
 
@@ -31,13 +31,14 @@ simulation to be much slower.
 
 ## 2. Patch bbhx (required)
 
-Apply both patches to the installed bbhx, and re-apply them whenever you
-reinstall it:
+Apply the three patches to the installed bbhx in this order, and re-apply them
+whenever you reinstall it:
 
 ```bash
 SITE=$(python -c "import bbhx, os; print(os.path.dirname(os.path.dirname(bbhx.__file__)))")
 patch -p1 -d "$SITE" < patches/bbhx-1.2.3-orbits-ptr.patch
 patch -p1 -d "$SITE" < patches/bbhx-1.2.3-tstart-window.patch
+patch -p1 -d "$SITE" < patches/bbhx-1.2.3-orbital-delay.patch
 ```
 
 ### 2a. Orbit pointer (`bbhx-1.2.3-orbits-ptr.patch`)
@@ -92,6 +93,32 @@ negative, where no orbit data exists. With the default `t_start = 0` the
 behaviour is unchanged. Touches `bbhx/waveformbuild.py` (one argument) and
 `bbhx/waveforms/phenomhm.py` (the two trims).
 
+### 2c. Orbital delay (`bbhx-1.2.3-orbital-delay.patch`)
+
+**Symptom.** None at run time. The delay between the Solar-System barycentre
+and LISA, `k.p0/c` (up to 499 s), enters the waveform twice. Two sources at
+opposite ecliptic longitudes arrive up to 1996 s apart instead of 998 s. The
+merger-time error in the SSB frame and its correlation with the sky position
+come out twice too large, and so does the time offset of the reflected sky
+mode. Simulations and analyses made with the same bbhx agree with each other,
+so the error shows only against other codes or real data.
+
+**Cause.** Since bbhx 1.1.0 the C response (`Response.cu`, `d_EvaluateGslr`)
+reads the spacecraft positions from the orbits object. These are relative to
+the Sun, while the formula needs them relative to the constellation centre.
+The link phase therefore already holds `exp(2 pi i f k.p0/c)`, and the code
+then adds the same delay to the waveform phase.
+
+**Fix.** After the C call, the patch multiplies the three transfer functions
+by `exp(-2 pi i f k.p0/c)`, with `p0` the analytic circular orbit that the C
+code uses for the phase term. The total delay is then the one given by the
+spacecraft positions, for any orbits object. It is the Python equivalent of
+passing `response = 0` to `d_EvaluateGslr`, and needs no rebuild. The patch
+touches only `bbhx/response/fastfdresponse.py` and must be applied after 2a.
+
+Data, observations and networks made before this patch use the doubled delay
+and are not compatible with simulations made after it.
+
 ## 3. Check the install
 
 ```bash
@@ -101,6 +128,7 @@ pytest                       # ~30 s, CPU only, no data files needed
 `test/test_simulator.py` builds bbhx waveforms on the CPU backend, so it fails
 with the `TypeError` above if patch 2a is missing. The tests use
 `t_obs_start = 0` and do not detect a missing patch 2b.
+`test/test_bbhx_orbital_delay.py` fails if patch 2c is missing.
 
 ## 4. Where outputs go
 

@@ -12,7 +12,7 @@ If necessary, you should try to remind the users of the risks of letting an agen
 
 `pembhb` is a **Simulation-Based Inference (SBI)** framework for Bayesian parameter estimation of Massive Black Hole Binaries (MBHBs) observed by the LISA space detector. It implements **TMNRE** (Truncated Marginal Neural Ratio Estimation), a likelihood-free inference method that trains neural classifiers to estimate posterior marginals.
 
-`bbhx` and `lisaanalysistools` are installed via pip and need two patches to bbhx (orbit pointer; observation-window start for `waveform_params.t_obs_start > 0`) — see `INSTALL.md` and `patches/`. Any local `BBHx/` / `LISAanalysistools/` checkouts are gitignored; ignore them.
+`bbhx` and `lisaanalysistools` are installed via pip and need three patches to bbhx (orbit pointer; observation-window start for `waveform_params.t_obs_start > 0`; orbital delay counted once) — see `INSTALL.md` and `patches/`. Any local `BBHx/` / `LISAanalysistools/` checkouts are gitignored; ignore them.
 
 ## Commands
 
