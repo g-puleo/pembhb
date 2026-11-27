@@ -31,8 +31,14 @@ simulation to be much slower.
 
 ## 2. Patch bbhx (required)
 
-Apply the three patches to the installed bbhx in this order, and re-apply them
-whenever you reinstall it:
+Apply the three patches to the installed bbhx, and re-apply them whenever you
+reinstall it. With the environment active:
+
+```bash
+bash scripts/patch_bbhx.sh
+```
+
+The script skips the patches that are already there. By hand, in this order:
 
 ```bash
 SITE=$(python -c "import bbhx, os; print(os.path.dirname(os.path.dirname(bbhx.__file__)))")
