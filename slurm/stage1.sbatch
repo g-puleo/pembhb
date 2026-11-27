@@ -1,11 +1,13 @@
 #!/bin/bash
 # Stage 1 of the 3-stage pipeline on Leonardo Booster: TMNRE with the conv encoder on the last 8 days,
 # native bbhx + tapered noise, on the band and (logMchirp, Deltat) box that stage 0 gave for one source.
-# Argument: the source tag, one of logMc5.25 logMc5.6 logMc5.9 logMc6.2 logMc6.45
-#   config  configs/datagen_stage1_<tag>.yaml                        (scripts/stage1_prepare.py)
-#   obs     $PEMBHB_DATA_DIR/stage_obs_m8h/<tag>/stage1/obs_8d_taperend6h_withnoise.{h5,yaml}
-#   run     stage1_<tag>
+# Arguments: the source tag, one of logMc5.25 logMc5.6 logMc5.9 logMc6.2 logMc6.45, and optionally the observation set
+# (default m8h; delayfix = observations and stage-0 boxes made after the bbhx orbital-delay patch, which the env must have)
+#   config  configs/datagen_stage1_<tag>[_<set>].yaml                (scripts/stage1_prepare.py)
+#   obs     $PEMBHB_DATA_DIR/stage_obs_<set>/<tag>/stage1/obs_8d_taperend6h_withnoise.{h5,yaml}
+#   run     stage1_<tag>[_<set>]
 # e.g.  sbatch -J stage1_logMc6.2 slurm/stage1.sbatch logMc6.2
+#       sbatch -J stage1_logMc5.25_delayfix slurm/stage1.sbatch logMc5.25 delayfix
 # Resume, chaining and exit rules are those of slurm/conv60k.sbatch (same argument for every job of a chain).
 # Outputs: slurm/logs/<name>_<jobid>.{out,err} (Slurm), slurm/logs/<name>_<jobid>/ (gpu.csv, spin/mask logs, summary)
 
@@ -28,10 +30,11 @@ set -uo pipefail
 
 MAX_ROUNDS=80
 TRAIN_CONFIG=train_conv60k_gpustream.yaml
-SRC=${1:?usage: sbatch slurm/stage1.sbatch logMc<mass>}
-RUN_NAME=stage1_$SRC
-DATAGEN_CONFIG=datagen_stage1_$SRC.yaml
-OBS=$PEMBHB_DATA_DIR/stage_obs_m8h/$SRC/stage1/obs_8d_taperend6h_withnoise.h5
+SRC=${1:?usage: sbatch slurm/stage1.sbatch logMc<mass> [obs set]}
+SET=${2:-}
+RUN_NAME=stage1_$SRC${SET:+_$SET}
+DATAGEN_CONFIG=datagen_stage1_$SRC${SET:+_$SET}.yaml
+OBS=$PEMBHB_DATA_DIR/stage_obs_${SET:-m8h}/$SRC/stage1/obs_8d_taperend6h_withnoise.h5
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 JOBDIR=$REPO/slurm/logs/${SLURM_JOB_NAME}_${SLURM_JOB_ID}
 mkdir -p "$JOBDIR" "$PEMBHB_DATA_DIR/tmp"
