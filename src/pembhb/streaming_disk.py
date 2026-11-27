@@ -31,7 +31,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from pembhb import get_numpy_complex_dtype, get_numpy_dtype, get_torch_dtype
 from pembhb.streaming import Producer, RingBuffer, _FrozenPoolDataset
-from pembhb.utils import mbhb_collate_fn
+from pembhb.utils import mbhb_collate_fn, parse_periodic_bc_spec
 
 
 class DiskRingBuffer(RingBuffer):
@@ -364,8 +364,9 @@ class DiskStreamingDataModule(L.LightningDataModule):
     def get_sincos_mean_std(self, periodic_bc_params):
         p = self._params_pool
         sincos_mean, sincos_std = [], []
-        for idx in periodic_bc_params:
-            col = p[:, idx]
+        indices, k_by_index = parse_periodic_bc_spec(periodic_bc_params)
+        for idx in indices:
+            col = k_by_index[idx] * p[:, idx]
             s, c = torch.sin(col), torch.cos(col)
             sincos_mean.extend([s.mean().item(), c.mean().item()])
             sincos_std.extend([s.std().item(), c.std().item()])

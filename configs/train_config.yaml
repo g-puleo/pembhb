@@ -34,9 +34,10 @@ marginals:
   - [phi]
   - [cosinc]
 marginal_schedule: []
-periodic_bc_params:
-- 5
-- 7
+periodic_bc_params:   # index: period (phi, lambda, psi)
+  5: 2*pi
+  7: 2*pi
+  9: pi
 device: cuda
 architecture:
   gradnorm:
