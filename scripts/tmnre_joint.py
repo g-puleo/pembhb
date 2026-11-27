@@ -228,18 +228,15 @@ def _check_obs_matches_datagen(obs_path, datagen_conf):
 def _discover_last_round(run_name, data_root_dir):
     """Return the index of the last completed round for *run_name*.
 
-    Scans ``{data_root_dir}/logs/{run_name}/round_{i}/version_*/checkpoints/``
-    for increasing *i* and returns the highest index for which a checkpoint
-    file exists, or 0 if none are found.
+    A round is complete when the last ``version_*`` of
+    ``{data_root_dir}/logs/{run_name}/round_{i}/`` holds ``truncation.ckpt``,
+    the file ``_restore_from_checkpoint`` loads. Returns 0 if round 1 is not complete.
     """
     log_root = os.path.join(data_root_dir, "logs")
     round_idx = 0
     while True:
         dirs = sorted(glob(os.path.join(log_root, run_name, f"round_{round_idx + 1}", "version_*")))
-        if not dirs:
-            break
-        ckpts = sorted(glob(os.path.join(dirs[-1], "checkpoints", "*.ckpt")))
-        if not ckpts:
+        if not dirs or not os.path.exists(os.path.join(dirs[-1], "truncation.ckpt")):
             break
         round_idx += 1
     return round_idx

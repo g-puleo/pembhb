@@ -117,7 +117,7 @@ The obs path used for each run is auto-logged to
 `{DATA_ROOT_DIR}/{TIME_OF_EXECUTION}/observation_used.yaml` so it can be
 recovered later without parsing stdout.
 
-To **resume** a previous run (auto-detects last completed round from checkpoints):
+To **resume** a previous run (the last completed round is the last one with a `truncation.ckpt`):
 
 ```bash
 python scripts/tmnre_joint.py \
@@ -203,7 +203,8 @@ Lightning creates a new `version_N` subdirectory each time the trainer starts. T
 |------|----------|
 | `events.out.tfevents.*` | Scalars: `train_loss`, `val_loss`, `val_accuracy`, per-head losses |
 | `hparams.yaml` | Hyperparameter snapshot |
-| `checkpoints/epoch=*.ckpt` | Best checkpoint (monitored: `val_loss`) — loaded by `--resume` |
+| `checkpoints/epoch=*.ckpt` | Best checkpoint (monitored: `val_loss`); debugging only, not used by `--resume` |
+| `truncation.ckpt` | Final-epoch weights of the round; marks the round as complete and is what `--resume` loads |
 | `simulation_round_{i}.yaml` | Copy of the datagen sidecar |
 
 ### Plots — `PLOTS_ROOT_DIR/{TIME_OF_EXECUTION}/`
