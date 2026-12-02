@@ -9,7 +9,10 @@
 #   config  configs/datagen_stage2_<tag>_<set>[_r<N>]_het.yaml   (slurm/stage2_setup_dbg.sbatch builds obs and config)
 #   run     stage2_<tag>_<set>_r<N>  or  stage2_<tag>_<set>_s0box
 # e.g.  sbatch -J stage2_logMc5.25 slurm/stage2.sbatch logMc5.25 delayfix 5
-# Resume, chaining and exit rules are those of slurm/conv60k.sbatch (same arguments for every job of a chain).
+# Optional environment: MAX_ROUNDS (80), TRAIN_CONFIG (train_stage2_het16k.yaml), DATAGEN_CONFIG (the config above),
+# NAME_SUFFIX (appended to the run name), e.g.
+#   MAX_ROUNDS=1 TRAIN_CONFIG=train_stage2_het16k_fixed100k.yaml NAME_SUFFIX=fixed100k sbatch -J stage2_logMc5.25 slurm/stage2.sbatch logMc5.25 delayfix 5
+# Resume, chaining and exit rules are those of slurm/conv60k.sbatch (same arguments and environment for every job of a chain).
 # Outputs: slurm/logs/<name>_<jobid>.{out,err} (Slurm), slurm/logs/<name>_<jobid>/ (gpu.csv, spin/mask logs, summary)
 #SBATCH --job-name=stage2
 #SBATCH --account=Sis26_trotta
@@ -30,13 +33,13 @@ source "$REPO/activate_venv.sh"   # modules + venv + PEMBHB_* dirs
 export PYTHONPATH=$REPO/src       # ...and runs its own source tree
 set -uo pipefail
 
-MAX_ROUNDS=80
-TRAIN_CONFIG=train_stage2_het16k.yaml
+MAX_ROUNDS=${MAX_ROUNDS:-80}
+TRAIN_CONFIG=${TRAIN_CONFIG:-train_stage2_het16k.yaml}
 SRC=${1:?usage: sbatch slurm/stage2.sbatch logMc<mass> <set> [stage-1 round]}
 SET=${2:?observation set, e.g. delayfix}
 RND=${3:-}
-RUN_NAME=stage2_${SRC}_${SET}_${RND:+r}${RND:-s0box}
-DATAGEN_CONFIG=datagen_stage2_${SRC}_${SET}${RND:+_r$RND}_het.yaml
+RUN_NAME=stage2_${SRC}_${SET}_${RND:+r}${RND:-s0box}${NAME_SUFFIX:+_$NAME_SUFFIX}
+DATAGEN_CONFIG=${DATAGEN_CONFIG:-datagen_stage2_${SRC}_${SET}${RND:+_r$RND}_het.yaml}
 HETDIR=$PEMBHB_DATA_DIR/stage_obs_$SET/$SRC/stage2${RND:+_r$RND}
 INIT=()
 [[ -z $RND ]] || INIT=(--initial-truncation "$HETDIR/prior_after_round_$RND.yaml")
@@ -106,7 +109,7 @@ kill $SMI 2>/dev/null
 # --- summary ------------------------------------------------------------------
 {
     echo "=== exit status $status at $(date -Is) (elapsed ${SECONDS}s) ==="
-    echo "peak GPU memory: $(awk -F', ' 'NR>1 {gsub(/ MiB/,"",$3); if ($3>m) m=$3} END {print m+0}' "$JOBDIR/gpu.csv") MiB"
+    echo "peak GPU memory: $(awk -F', ' 'NR>1 {v=$3+0; if (v>m) m=v} END {print m+0}' "$JOBDIR/gpu.csv") MiB"
     grep -h "Stopped after epoch" "$REPO/slurm/logs/${SLURM_JOB_NAME}_${SLURM_JOB_ID}.out" | tail -3
     if [[ $status -ne 0 ]]; then
         echo "--- last 30 lines of stderr ---"

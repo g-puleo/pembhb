@@ -8,8 +8,8 @@ from pembhb.utils import (
     ordered_prior_keys,
     get_widest_interval_1d,
     get_widest_box_2d,
-    get_logratios_grid,
-    get_logratios_grid_2d,
+    get_logratios_grids,
+    materialize_gpu_noise,
     get_pvalues_1d,
     grid_posterior_moments_1d,
     grid_posterior_moments_2d,
@@ -1182,7 +1182,8 @@ class CalibrationMonitor(Callback):
 
     Every ``run_every_n_epochs`` epochs it evaluates the 1-D marginal posteriors
     on ``test_n`` simulations of the round's test split and, per marginal, the
-    ranks ``r_i = F̂_post(θ_true^i)`` of the true values:
+    ranks ``r_i = F̂_post(θ_true^i)`` of the true values. The noise of the test
+    simulations is drawn once, at the round's first evaluation, and kept:
 
     * ``D`` — Kolmogorov-Smirnov distance of the ranks from ``Uniform(0, 1)``
       (0 = calibrated; any miscalibration raises it).
@@ -1224,6 +1225,7 @@ class CalibrationMonitor(Callback):
         # ``Subset`` of the data module's test split) and reused every epoch
         # so the rank distributions are comparable across time.
         self.test_loader = test_loader
+        self._batches = None    # (data, truths) of the test pool on the device, noise drawn once
         self.marginals_1d_info = marginals_1d_info
         self.ngrid_points = ngrid_points
         self.warmup_epochs = warmup_epochs
@@ -1338,6 +1340,15 @@ class CalibrationMonitor(Callback):
             if was_training:
                 pl_module.train()
 
+    def _test_batches(self, pl_module):
+        if self._batches is None:
+            self._batches = []
+            for batch in self.test_loader:
+                batch = materialize_gpu_noise(batch)
+                self._batches.append(((batch["wave_fd"] + batch["noise_fd"]).to(pl_module.device),
+                                      batch["source_parameters"]))
+        return self._batches
+
     def _evaluate(self, trainer, pl_module, kstest, stats_only=False):
         keys = _param_keys(pl_module)  # basis-aware parameter names
         self._lt_keys = keys  # cache for _write_lt_h5 (has no pl_module)
@@ -1347,13 +1358,12 @@ class CalibrationMonitor(Callback):
         # {label: (param_name, mean (n_test,), std (n_test,))} for λ/τ.
         moments_1d: dict = {}
 
+        grids_1d, grids_2d = get_logratios_grids(
+            self._test_batches(pl_module), pl_module, self.ngrid_points, self.marginals_1d_info,
+            self.marginals_2d_info if self.compute_lambda_tau else (),
+        )
         for label, in_idx, out_idx in self.marginals_1d_info:
-            logratios, inj_params, grid = get_logratios_grid(
-                self.test_loader, pl_module, self.ngrid_points,
-                in_param_idx=in_idx, out_param_idx=out_idx,
-            )
-            # get_pvalues_1d expects grid shape (ngrid, 1) (as returned by
-            # get_logratios_grid).  Pass through unchanged.
+            logratios, inj_params, grid = grids_1d[label]
             ranks = get_pvalues_1d(logratios, grid, inj_params)
             ranks_per_marginal[label] = np.asarray(ranks)
 
@@ -1394,7 +1404,7 @@ class CalibrationMonitor(Callback):
         })
 
         if self.compute_lambda_tau:
-            self._update_lambda_tau(cum_ep, moments_1d, pl_module)
+            self._update_lambda_tau(cum_ep, moments_1d, grids_2d, pl_module)
 
         if trainer.logger is not None and per_marginal:
             metrics = {}
@@ -1471,7 +1481,7 @@ class CalibrationMonitor(Callback):
         self._lt_means.setdefault(label, {}).setdefault(param, []).append(mean)
         self._lt_stds.setdefault(label, {}).setdefault(param, []).append(std)
 
-    def _update_lambda_tau(self, cum_ep, moments_1d, pl_module):
+    def _update_lambda_tau(self, cum_ep, moments_1d, grids_2d, pl_module):
         self._lt_ensure_fisher()
         self._lt_cum_eps.append(int(cum_ep))
         keys = _param_keys(pl_module)  # basis-aware parameter names
@@ -1480,10 +1490,7 @@ class CalibrationMonitor(Callback):
             self._lt_append(label, param, mean, std)
 
         for label, in_idx, out_idx in self.marginals_2d_info:
-            logratios, _, gx, gy = get_logratios_grid_2d(
-                self.test_loader, pl_module, self.ngrid_points,
-                out_param_idx=out_idx, in_param_idx=in_idx,
-            )
+            logratios, _, gx, gy = grids_2d[label]
             m0, s0, m1, s1 = grid_posterior_moments_2d(logratios, gx, gy)
             self._lt_append(label, keys[in_idx[0]], m0, s0)
             self._lt_append(label, keys[in_idx[1]], m1, s1)

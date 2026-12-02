@@ -1,0 +1,82 @@
+# configs/datagen_stage2_logMc5.25_delayfix.yaml heterodyned on ${PEMBHB_DATA_DIR}/stage_obs_delayfix/logMc5.25/stage2_r5/het_16000.npz (scripts/build_heterodyne.py); prior = ${PEMBHB_DATA_DIR}/stage_obs_delayfix/logMc5.25/stage2_r5/prior_after_round_5.yaml
+waveform_params:
+  channels: AE
+  modes:
+  - - 2
+    - 2
+  - - 2
+    - 1
+  - - 3
+    - 3
+  - - 3
+    - 2
+  - - 4
+    - 4
+  - - 4
+    - 3
+  noise: sangria
+  duration: 10.714285714285714
+  freq_spacing: linear
+  n_freq_bins: 4096
+  fmin: 0.0001
+  downsamplefactor: 1
+  t_obs_start: 297.25636300400004
+  td:
+    dt: 5.0
+    round_trip: true
+    lookback_days: 180
+    taper_days: 1.0
+    bbhx_length: 4096
+    chunk: 16
+    taper_days_end: 0.25
+    heterodyne:
+      file: ${PEMBHB_DATA_DIR}/stage_obs_delayfix/logMc5.25/stage2_r5/het_16000.npz
+prior:
+  Deltat:
+  - -0.3345545804729827
+  - -0.3217661176488906
+  chi_diff:
+  - -0.07889966926996128
+  - 0.10932330835291657
+  chi_eff:
+  - -0.016521527802944195
+  - 0.009519084060192102
+  cosinc:
+  - -0.5437217111699282
+  - 0.5529737751185894
+  dist:
+  - 5.825899308240041
+  - 11.885597268342973
+  lambda:
+  - 0.0
+  - 6.283185307179586
+  logMchirp:
+  - 5.2487071870118225
+  - 5.251035158936686
+  phi:
+  - 1.7304741394338672
+  - 3.98576145592311
+  psi:
+  - -1.734723475976807e-18
+  - 3.14159265358979
+  q:
+  - 2.9045887639420114
+  - 3.0724109149212016
+  sinbeta:
+  - -1.0
+  - 0.8183135986328125
+prior_dist_volumetric: true
+injection:
+  logMchirp: 5.25
+  q: 3.0
+  chi_eff: 0.0
+  chi_diff: 0.0
+  dist: 10.0
+  phi: 3.1415
+  cosinc: 0.5
+  lambda: 3.14159265358979
+  sinbeta: 0.2
+  psi: 1.0
+  Deltat: -0.3333333333333333
+spin_param_basis: chieff_chidiff
+backend: cuda12x

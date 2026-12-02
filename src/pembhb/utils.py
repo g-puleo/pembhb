@@ -349,6 +349,76 @@ def get_logratios_grid_2d(dataloader: torch.utils.data.DataLoader, model: 'Infer
 
     return results, injection_params, grid_x.cpu().numpy(), grid_y.cpu().numpy()
 
+
+def get_logratios_grids(batches, model, ngrid_points, marginals_1d, marginals_2d=(), max_rows=20000):
+    """Grid log-ratios of several marginals on fixed data, with each observation encoded once.
+
+    Same grids (the trained prior box) and outputs as :func:`get_logratios_grid` and
+    :func:`get_logratios_grid_2d`, for FD-only models with ``logratios_from_summary``.
+    All 1-D marginals share one sweep of the heads: a head reads only its own parameter
+    columns, so every column carries its own grid.
+
+    :param batches: list of ``(data_fd, source_parameters)`` on the model's device, noise included
+    :param marginals_1d: list of ``(label, in_param_idx, out_param_idx)``
+    :param marginals_2d: list of ``(label, (in_idx_0, in_idx_1), out_param_idx)``
+    :param max_rows: rows (observations x grid points) per forward pass of the heads
+    :return: ``{label: (logratios, injection_params, grid)}``, ``{label: (logratios, injection_params, grid_x, grid_y)}``
+    """
+    device = next(model.parameters()).device
+    sik = model.hparams["dataset_info"]["sampler_init_kwargs"]
+    keys = ordered_prior_keys(sik.get("spin_param_basis", "chi1chi2"))
+
+    def axis(i):
+        low, high = sik["prior_bounds"][keys[i]]
+        return torch.linspace(low, high, ngrid_points).to(device)
+
+    grid_1d = torch.zeros(ngrid_points, len(keys), device=device)
+    for _, i, _ in marginals_1d:
+        grid_1d[:, i] = axis(i)
+    grids_2d = []
+    for _, (i0, i1), _ in marginals_2d:
+        grid_x, grid_y = torch.meshgrid(axis(i0), axis(i1), indexing="xy")
+        grid = torch.zeros(ngrid_points ** 2, len(keys), device=device)
+        grid[:, i0], grid[:, i1] = grid_x.flatten(), grid_y.flatten()
+        grids_2d.append((grid, grid_x.cpu().numpy(), grid_y.cpu().numpy()))
+
+    def sweep(summary, n_obs, grid, cols):
+        """Heads ``cols`` on every row of ``grid`` for each observation: (n_obs, len(grid), len(cols))."""
+        step = max(1, max_rows // len(grid))
+        out = []
+        for s in range(0, n_obs, step):
+            n = min(step, n_obs - s)
+            rows = lambda v: v[s:s + n].repeat_interleave(len(grid), dim=0)
+            tiled = {k: rows(v) for k, v in summary.items()} if isinstance(summary, dict) else rows(summary)
+            logratios = model.logratios_from_summary(tiled, None, grid.repeat(n, 1))[:, cols]
+            out.append(logratios.reshape(n, len(grid), len(cols)).cpu())
+        return torch.cat(out).numpy()
+
+    cols_1d = [out_idx for _, _, out_idx in marginals_1d]
+    lr_1d, lr_2d, truths = [], [[] for _ in marginals_2d], []
+    model.eval()
+    with torch.no_grad():
+        for data_fd, source_parameters in batches:
+            n_obs = data_fd.shape[0]
+            summary = model.encode_summary(data_fd)
+            if marginals_1d:
+                lr_1d.append(sweep(summary, n_obs, grid_1d, cols_1d))
+            for k, (_, _, out_idx) in enumerate(marginals_2d):
+                lr_2d[k].append(sweep(summary, n_obs, grids_2d[k][0], [out_idx])[..., 0])
+            truths.append(source_parameters.cpu())
+    truths = torch.cat(truths).numpy()
+
+    out_1d, out_2d = {}, {}
+    if marginals_1d:
+        lr_1d = np.concatenate(lr_1d)
+        for k, (label, i, _) in enumerate(marginals_1d):
+            out_1d[label] = (lr_1d[..., k], truths[:, i], grid_1d[:, i:i + 1].cpu().numpy())
+    for k, (label, (i0, i1), _) in enumerate(marginals_2d):
+        logratios = np.concatenate(lr_2d[k]).reshape(-1, ngrid_points, ngrid_points)
+        out_2d[label] = (logratios, truths[:, [i0, i1]], grids_2d[k][1], grids_2d[k][2])
+    return out_1d, out_2d
+
+
 def get_pvalues_1d(logratios: np.array, grid: np.array, inj_param: np.array):
     """Calculate p-values for a 1D logratios array. 
     Recall that exp(logratios) = posterior/prior, and here we assume a uniform prior. 
@@ -2151,6 +2221,7 @@ def compute_fisher_sigmas_for_testset(
     :rtype: tuple[np.ndarray, list]
     """
     from pembhb.simulator import MBHBSimulatorFD  # lazy: avoid circular import
+    from pembhb.heterodyne import Heterodyne
 
     true_params = np.asarray(true_params, dtype=np.float64)
     assert true_params.ndim == 2 and true_params.shape[1] == len(_ORDERED_PRIOR_KEYS), (
@@ -2162,6 +2233,8 @@ def compute_fisher_sigmas_for_testset(
     fisher_config = copy.deepcopy(datagen_config)
     fisher_config["backend"] = backend
     wp = fisher_config["waveform_params"]
+    # the Fisher is taken on the fine grid: the heterodyne only bins the guard's waveform
+    het_conf = (wp.get("td") or {}).pop("heterodyne", None)
     simulator = MBHBSimulatorFD(
         fisher_config,
         sampler_init_kwargs={
@@ -2174,22 +2247,6 @@ def compute_fisher_sigmas_for_testset(
         n_freq_bins=wp.get("n_freq_bins", 4096),
         freq_spacing=wp.get("freq_spacing", "linear"),
     )
-
-    # One-off consistency guard: the waveform we differentiate must be the one
-    # that generated the test data. A grid/modes/length mismatch shows up here.
-    if wave_fd_check is not None:
-        theta0 = true_params[0].reshape(-1, 1)
-        bbhx_true = simulator.sampler.samples_to_bbhx_input(
-            theta0, t_obs_end=simulator.t_obs_end_SI
-        )
-        h_true = simulator.generate(bbhx_true)[0]
-        rel = np.linalg.norm(h_true - wave_fd_check) / (np.linalg.norm(wave_fd_check) + 1e-30)
-        if rel > 1e-2:
-            raise AssertionError(
-                f"[Fisher-τ] regenerated waveform mismatch (rel diff {rel:.2e} > 1e-2): "
-                f"simulator grid/modes inconsistent with the test data."
-            )
-        print(f"[Fisher-τ] consistency check passed (rel diff {rel:.2e}).")
 
     # Per-(point, param) steps, mirroring compute_fisher_matrix_waveform_deriv:
     # the diagnostic step, clamped for inc/beta whose cos/sin coord lives on
@@ -2233,6 +2290,27 @@ def compute_fisher_sigmas_for_testset(
     mask = (freqs >= FMIN_FLOOR) & np.all(asd > 0, axis=0)
     weight = np.zeros_like(asd)
     weight[:, mask] = 4.0 * df_arr[mask] / asd[:, mask] ** 2     # (n_ch, n_freq)
+
+    # One-off consistency guard: the waveform we differentiate must be the one
+    # that generated the test data. A grid/modes/length mismatch shows up here.
+    if wave_fd_check is not None:
+        theta0 = true_params[0].reshape(-1, 1)
+        bbhx_true = simulator.sampler.samples_to_bbhx_input(
+            theta0, t_obs_end=simulator.t_obs_end_SI
+        )
+        h_true, w_check = simulator.generate(bbhx_true)[0], weight
+        if het_conf is not None:    # the test data are binned
+            het = Heterodyne.load(os.path.expandvars(het_conf["file"]))
+            h_true, w_check = het.bin(h_true), het.B
+        # noise-weighted: the plain norm is dominated by a few top-edge bins that carry no weight
+        rel = np.sqrt(np.sum(w_check * np.abs(h_true - wave_fd_check) ** 2)
+                      / np.sum(w_check * np.abs(wave_fd_check) ** 2))
+        if rel > 1e-2:
+            raise AssertionError(
+                f"[Fisher-τ] regenerated waveform mismatch (rel diff {rel:.2e} > 1e-2): "
+                f"simulator grid/modes inconsistent with the test data."
+            )
+        print(f"[Fisher-τ] consistency check passed (rel diff {rel:.2e}).")
 
     # Batched Richardson Jacobian + Fisher, chunked over points. Stencil
     # columns per (point, param): [+dx, -dx, +2dx, -2dx].
